@@ -4,7 +4,7 @@ import com.example.mypin.domain.model.PinEntity
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-class PinGradientIndexesTest {
+class PinAppearanceTest {
 
     private fun pins(count: Int) = List(count) {
         PinEntity("place-$it", "Place $it", "Food", 37.78, -122.41, "", 4.5, 1.0)
@@ -20,5 +20,12 @@ class PinGradientIndexesTest {
         val indexes = gradientIndexesOf(pins(4), gradientCount = 3)
 
         assertEquals(listOf(0, 1, 2, 0), pins(4).map { indexes.getValue(it.id) })
+    }
+
+    @Test
+    fun `the initial is one whole character`() {
+        assertEquals("S", initialOf("SFMOMA"))
+        assertEquals("\uD83C\uDF5C", initialOf("\uD83C\uDF5C Ramen"))
+        assertEquals("", initialOf(""))
     }
 }

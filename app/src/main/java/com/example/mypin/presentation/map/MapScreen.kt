@@ -142,6 +142,8 @@ private const val CAMERA_ANIMATION_MS = 800
 
 // Room for half a pin icon plus a small gap, so pins are never cut off.
 private val PinEdgeMargin = 36.dp
+// The floating buttons are 56dp wide and sit 16dp from the right edge.
+private val FloatingButtonsWidth = 72.dp
 private val AttributionMargin = 8.dp
 private val MapLibreLogoWidth = 88.dp
 // The credits button sits to the right of the logo.
@@ -167,13 +169,16 @@ fun MapScreen(
 
     // The controls float over a full-screen map. Their measured heights tell
     // the camera which part of the map is left between them. They are only read
-    // when the camera moves: reading them during composition would redraw the
-    // whole screen on every frame of a row's selection animation.
+    // when the camera moves: reading them during composition would recompose
+    // the whole screen on every frame of a row's selection animation.
     var topOverlayHeight by remember { mutableIntStateOf(0) }
     var bottomOverlayHeight by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val pinMargin = with(density) { PinEdgeMargin.roundToPx() }
-    val mapPadding = { MapPadding(top = topOverlayHeight, bottom = bottomOverlayHeight) }
+    val buttonsWidth = with(density) { FloatingButtonsWidth.roundToPx() }
+    val mapPadding = {
+        MapPadding(top = topOverlayHeight, bottom = bottomOverlayHeight, end = buttonsWidth)
+    }
 
     // Since Android 12 the user can allow only an approximate location, which is
     // enough here, so ask for both permissions and accept either one.
@@ -307,8 +312,6 @@ private fun MapViewContainer(
     onMapViewCreated: (MapView) -> Unit,
     onMapReady: (MapLibreMap) -> Unit
 ) {
-    val context = LocalContext.current
-
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
@@ -318,8 +321,14 @@ private fun MapViewContainer(
                 // forwarded even when the download fails, or it would leak and not
                 // retry when the connection returns.
                 onMapViewCreated(this)
+                // MapLibre keeps retrying and reports every failure, so only the
+                // first one is shown.
+                var hasReportedFailure = false
                 addOnDidFailLoadingMapListener {
-                    Toast.makeText(ctx, R.string.map_load_failed, Toast.LENGTH_LONG).show()
+                    if (!hasReportedFailure) {
+                        hasReportedFailure = true
+                        Toast.makeText(ctx, R.string.map_load_failed, Toast.LENGTH_LONG).show()
+                    }
                 }
                 getMapAsync { map ->
                     map.cameraPosition = CameraPosition.Builder()
@@ -332,7 +341,10 @@ private fun MapViewContainer(
                     map.uiSettings.isScrollGesturesEnabled = true
                     map.uiSettings.isDoubleTapGesturesEnabled = true
 
-                    map.setStyle(STYLE_URL) { onMapReady(map) }
+                    // MapLibre drops a setStyle callback after a failed download,
+                    // but keeps a getStyle one until a retry succeeds.
+                    map.setStyle(STYLE_URL)
+                    map.getStyle { onMapReady(map) }
                 }
             }
         }
@@ -350,7 +362,7 @@ private fun updateMapPins(
         val featureArray = JSONArray()
         for (pin in pins) {
             val gradientIndex = gradientIndexes.getValue(pin.id)
-            val initial = pin.name.take(1)
+            val initial = initialOf(pin.name)
 
             // Named after what is drawn, so a reloaded list can never show an
             // outdated icon, and places that look the same share one.
@@ -452,10 +464,11 @@ private fun createCircularPinBitmap(
 }
 
 /**
- * Pixels that the top controls and the bottom sheet cover. The floating buttons
- * on the right are left out on purpose: they only cover a small corner.
+ * Pixels that the top controls, the bottom sheet and the floating buttons cover.
+ * Only a fit of several pins uses [end]; a single place is centered across the
+ * full width, where the buttons don't reach it.
  */
-private data class MapPadding(val top: Int, val bottom: Int)
+private data class MapPadding(val top: Int, val bottom: Int, val end: Int)
 
 private fun fitCameraToPins(
     map: MapLibreMap,
@@ -479,7 +492,7 @@ private fun fitCameraToPins(
             boundsBuilder.build(),
             pinMargin,
             padding.top + pinMargin,
-            pinMargin,
+            padding.end + pinMargin,
             padding.bottom + pinMargin
         ),
         CAMERA_ANIMATION_MS
@@ -826,7 +839,7 @@ private fun PinRow(
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = pin.name.firstOrNull()?.toString() ?: "",
+                text = initialOf(pin.name),
                 color = White,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold
