@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">MyPin</string>
+    <string name="location_not_found">Your location isn\'t available yet. Check that location is on, then try again.</string>
+    <string name="map_load_failed">The map couldn\'t load. Check your internet connection.</string>
 </resources>
