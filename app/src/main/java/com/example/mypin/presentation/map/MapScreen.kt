@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.widget.Toast
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,7 +25,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -54,6 +54,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,11 +79,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.mypin.R
 import com.example.mypin.domain.model.PinEntity
 import com.example.mypin.ui.theme.MyPinTheme
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
-import com.google.accompanist.permissions.rememberPermissionState
+import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import org.json.JSONArray
 import org.json.JSONObject
 import org.maplibre.android.camera.CameraPosition
@@ -140,8 +143,14 @@ private const val CAMERA_ANIMATION_MS = 800
 // Room for half a pin icon plus a small gap, so pins are never cut off.
 private val PinEdgeMargin = 36.dp
 private val AttributionMargin = 8.dp
-// The MapLibre logo is 88dp wide; the credits button sits to the right of it.
-private val AttributionStartMargin = 100.dp
+private val MapLibreLogoWidth = 88.dp
+// The credits button sits to the right of the logo.
+private val AttributionStartMargin = AttributionMargin + MapLibreLogoWidth + 4.dp
+
+private val LocationPermissions = listOf(
+    Manifest.permission.ACCESS_FINE_LOCATION,
+    Manifest.permission.ACCESS_COARSE_LOCATION
+)
 
 @OptIn(ExperimentalPermissionsApi::class)
 @Composable
@@ -155,48 +164,41 @@ fun MapScreen(
 
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var mapView by remember { mutableStateOf<MapView?>(null) }
-    var hasFittedInitialCamera by remember { mutableStateOf(false) }
 
     // The controls float over a full-screen map. Their measured heights tell
-    // the camera which part of the map the user can actually see.
+    // the camera which part of the map is left between them. They are only read
+    // when the camera moves: reading them during composition would redraw the
+    // whole screen on every frame of a row's selection animation.
     var topOverlayHeight by remember { mutableIntStateOf(0) }
     var bottomOverlayHeight by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
-    val statusBarHeight = WindowInsets.statusBars.getTop(density)
-    val visibleArea = with(density) {
-        MapPadding(
-            top = statusBarHeight + topOverlayHeight,
-            bottom = bottomOverlayHeight,
-            pinMargin = PinEdgeMargin.roundToPx()
-        )
-    }
+    val pinMargin = with(density) { PinEdgeMargin.roundToPx() }
+    val mapPadding = { MapPadding(top = topOverlayHeight, bottom = bottomOverlayHeight) }
 
-    val locationPermissionState = rememberPermissionState(
-        Manifest.permission.ACCESS_FINE_LOCATION
-    )
+    // Since Android 12 the user can allow only an approximate location, which is
+    // enough here, so ask for both permissions and accept either one.
+    val locationPermissionState = rememberMultiplePermissionsState(LocationPermissions)
+    val canUseLocation = locationPermissionState.permissions.any { it.status.isGranted }
 
     val pins = (uiState as? MapUiState.Success)?.filteredPins.orEmpty()
 
-    // Colours follow the place's position in the full list, not the filtered
-    // one, so a pin and its row keep the same colour under every filter.
     val allPins = (uiState as? MapUiState.Success)?.pins.orEmpty()
-    val gradientIndexes = remember(allPins) { gradientIndexesOf(allPins) }
+    val gradientIndexes = remember(allPins) { gradientIndexesOf(allPins, PinGradients.size) }
 
     Box(modifier = modifier.fillMaxSize()) {
         MapViewContainer(
             modifier = Modifier.fillMaxSize(),
-            onMapReady = { map, mv ->
-                mapLibreMap = map
-                mapView = mv
-            }
+            onMapViewCreated = { mapView = it },
+            onMapReady = { mapLibreMap = it }
         )
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-        ) {
-            Column(modifier = Modifier.onSizeChanged { topOverlayHeight = it.height }) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Measured outside the padding, so the height includes the status bar.
+            Column(
+                modifier = Modifier
+                    .onSizeChanged { topOverlayHeight = it.height }
+                    .statusBarsPadding()
+            ) {
                 Spacer(modifier = Modifier.height(12.dp))
 
                 SearchBarSection(modifier = Modifier.padding(horizontal = 16.dp))
@@ -214,10 +216,10 @@ fun MapScreen(
 
             FloatingActionButtonsColumn(
                 onMyLocationClick = {
-                    if (locationPermissionState.status.isGranted) {
-                        animateToUserLocation(mapLibreMap, context, visibleArea)
+                    if (canUseLocation) {
+                        animateToUserLocation(mapLibreMap, context, mapPadding())
                     } else {
-                        locationPermissionState.launchPermissionRequest()
+                        locationPermissionState.launchMultiplePermissionRequest()
                     }
                 },
                 onAddPinClick = onAddPinClick,
@@ -233,7 +235,7 @@ fun MapScreen(
                     selectedPinId = (uiState as? MapUiState.Success)?.selectedPinId,
                     onPinClick = { pin ->
                         viewModel.selectPin(pin.id)
-                        animateToPin(mapLibreMap, pin, visibleArea)
+                        animateToPin(mapLibreMap, pin, mapPadding())
                     }
                 )
 
@@ -246,34 +248,31 @@ fun MapScreen(
     }
 
     // The map loads asynchronously and usually becomes ready after the pins and
-    // the permission state are known. Both effects are keyed on the map as well,
-    // so they run again once it exists.
-    LaunchedEffect(mapLibreMap, pins) {
-        mapLibreMap?.let { map ->
-            updateMapPins(map, context, pins, gradientIndexes)
-            if (!hasFittedInitialCamera && pins.isNotEmpty()) {
-                fitCameraToPins(map, pins, visibleArea)
-                hasFittedInitialCamera = true
-            }
-        }
+    // the permission state are known. The effects below are keyed on the map as
+    // well, so they run again once it exists.
+    LaunchedEffect(mapLibreMap, pins, gradientIndexes) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        updateMapPins(map, context, pins, gradientIndexes)
+
+        // The sheet's height depends on how many places it lists. By the next
+        // frame it has been measured for these pins, so the padding is current.
+        withFrameNanos { }
+        fitCameraToPins(map, pins, mapPadding(), pinMargin)
     }
 
-    LaunchedEffect(mapLibreMap, locationPermissionState.status.isGranted) {
-        if (locationPermissionState.status.isGranted) {
-            enableLocationComponent(mapLibreMap, context)
-        }
+    LaunchedEffect(mapLibreMap, canUseLocation) {
+        if (canUseLocation) enableLocationComponent(mapLibreMap, context)
     }
 
     // OpenStreetMap data must be credited, so keep the logo and the credits
     // button above the bottom sheet instead of hidden behind it.
-    LaunchedEffect(mapLibreMap, bottomOverlayHeight) {
-        mapLibreMap?.uiSettings?.let { settings ->
-            with(density) {
-                val margin = AttributionMargin.roundToPx()
-                val bottom = bottomOverlayHeight + margin
-                settings.setLogoMargins(margin, 0, 0, bottom)
-                settings.setAttributionMargins(AttributionStartMargin.roundToPx(), 0, 0, bottom)
-            }
+    LaunchedEffect(mapLibreMap, density) {
+        val settings = mapLibreMap?.uiSettings ?: return@LaunchedEffect
+        val margin = with(density) { AttributionMargin.roundToPx() }
+        val creditsStart = with(density) { AttributionStartMargin.roundToPx() }
+        snapshotFlow { bottomOverlayHeight + margin }.collect { bottom ->
+            settings.setLogoMargins(margin, 0, 0, bottom)
+            settings.setAttributionMargins(creditsStart, 0, 0, bottom)
         }
     }
 
@@ -305,7 +304,8 @@ private fun MapViewLifecycle(mapView: MapView?) {
 @Composable
 private fun MapViewContainer(
     modifier: Modifier = Modifier,
-    onMapReady: (MapLibreMap, MapView) -> Unit
+    onMapViewCreated: (MapView) -> Unit,
+    onMapReady: (MapLibreMap) -> Unit
 ) {
     val context = LocalContext.current
 
@@ -314,6 +314,13 @@ private fun MapViewContainer(
         factory = { ctx ->
             MapView(ctx).apply {
                 onCreate(null)
+                // Hand the view over before the style loads. Its lifecycle must be
+                // forwarded even when the download fails, or it would leak and not
+                // retry when the connection returns.
+                onMapViewCreated(this)
+                addOnDidFailLoadingMapListener {
+                    Toast.makeText(ctx, R.string.map_load_failed, Toast.LENGTH_LONG).show()
+                }
                 getMapAsync { map ->
                     map.cameraPosition = CameraPosition.Builder()
                         .target(LatLng(DEFAULT_LAT, DEFAULT_LNG))
@@ -325,17 +332,12 @@ private fun MapViewContainer(
                     map.uiSettings.isScrollGesturesEnabled = true
                     map.uiSettings.isDoubleTapGesturesEnabled = true
 
-                    map.setStyle(STYLE_URL) { style ->
-                        onMapReady(map, this@apply)
-                    }
+                    map.setStyle(STYLE_URL) { onMapReady(map) }
                 }
             }
         }
     )
 }
-
-private fun gradientIndexesOf(pins: List<PinEntity>): Map<String, Int> =
-    pins.withIndex().associate { (index, pin) -> pin.id to index % PinGradients.size }
 
 private fun updateMapPins(
     map: MapLibreMap,
@@ -347,6 +349,16 @@ private fun updateMapPins(
         val existingSource = style.getSource("pins-source") as? GeoJsonSource
         val featureArray = JSONArray()
         for (pin in pins) {
+            val gradientIndex = gradientIndexes.getValue(pin.id)
+            val initial = pin.name.take(1)
+
+            // Named after what is drawn, so a reloaded list can never show an
+            // outdated icon, and places that look the same share one.
+            val iconId = "pin-icon-$gradientIndex-$initial"
+            if (style.getImage(iconId) == null) {
+                style.addImage(iconId, createCircularPinBitmap(context, gradientIndex, initial))
+            }
+
             val feature = JSONObject().apply {
                 put("type", "Feature")
                 put("geometry", JSONObject().apply {
@@ -357,7 +369,7 @@ private fun updateMapPins(
                     put("id", pin.id)
                     put("name", pin.name)
                     put("category", pin.category)
-                    put("icon", "pin-icon-${pin.id}")
+                    put("icon", iconId)
                 })
             }
             featureArray.put(feature)
@@ -367,35 +379,10 @@ private fun updateMapPins(
             put("features", featureArray)
         }.toString()
 
-        val newIconIds = pins.map { "pin-icon-${it.id}" }.toSet()
-
         if (existingSource != null) {
             existingSource.setGeoJson(geoJson)
-            val currentIcons = mutableSetOf<String>()
-            for (pin in pins) {
-                val iconId = "pin-icon-${pin.id}"
-                if (style.getImage(iconId) == null) {
-                    val bitmap = createCircularPinBitmap(
-                        context = context,
-                        gradientIndex = gradientIndexes[pin.id] ?: 0,
-                        initial = pin.name.firstOrNull()?.toString() ?: ""
-                    )
-                    style.addImage(iconId, bitmap)
-                }
-                currentIcons.add(iconId)
-            }
         } else {
-            val source = GeoJsonSource("pins-source", geoJson)
-            style.addSource(source)
-
-            for (pin in pins) {
-                val bitmap = createCircularPinBitmap(
-                    context = context,
-                    gradientIndex = gradientIndexes[pin.id] ?: 0,
-                    initial = pin.name.firstOrNull()?.toString() ?: ""
-                )
-                style.addImage("pin-icon-${pin.id}", bitmap)
-            }
+            style.addSource(GeoJsonSource("pins-source", geoJson))
 
             val symbolLayer = SymbolLayer("pins-layer", "pins-source")
             symbolLayer.setProperties(
@@ -464,11 +451,19 @@ private fun createCircularPinBitmap(
     return bitmap
 }
 
-/** Pixels at the top and bottom of the map that the floating controls cover. */
-private data class MapPadding(val top: Int, val bottom: Int, val pinMargin: Int)
+/**
+ * Pixels that the top controls and the bottom sheet cover. The floating buttons
+ * on the right are left out on purpose: they only cover a small corner.
+ */
+private data class MapPadding(val top: Int, val bottom: Int)
 
-private fun fitCameraToPins(map: MapLibreMap?, pins: List<PinEntity>, padding: MapPadding) {
-    if (map == null || pins.isEmpty()) return
+private fun fitCameraToPins(
+    map: MapLibreMap,
+    pins: List<PinEntity>,
+    padding: MapPadding,
+    pinMargin: Int
+) {
+    if (pins.isEmpty()) return
 
     if (pins.size == 1) {
         animateToPin(map, pins[0], padding)
@@ -482,21 +477,21 @@ private fun fitCameraToPins(map: MapLibreMap?, pins: List<PinEntity>, padding: M
     map.animateCamera(
         CameraUpdateFactory.newLatLngBounds(
             boundsBuilder.build(),
-            padding.pinMargin,
-            padding.top + padding.pinMargin,
-            padding.pinMargin,
-            padding.bottom + padding.pinMargin
+            pinMargin,
+            padding.top + pinMargin,
+            pinMargin,
+            padding.bottom + pinMargin
         ),
         CAMERA_ANIMATION_MS
     )
 }
 
 private fun animateToPin(map: MapLibreMap?, pin: PinEntity, padding: MapPadding) {
-    animateToVisibleCentre(map, LatLng(pin.latitude, pin.longitude), PIN_ZOOM, padding)
+    animateToVisibleCenter(map, LatLng(pin.latitude, pin.longitude), PIN_ZOOM, padding)
 }
 
-/** Moves [target] to the middle of the uncovered part of the map. */
-private fun animateToVisibleCentre(
+/** Moves [target] to the middle of the map between the top controls and the sheet. */
+private fun animateToVisibleCenter(
     map: MapLibreMap?,
     target: LatLng,
     zoom: Double,
@@ -514,36 +509,35 @@ private fun animateToVisibleCentre(
     )
 }
 
+private fun hasLocationPermission(context: Context): Boolean = LocationPermissions.any {
+    PermissionChecker.checkSelfPermission(context, it) == PermissionChecker.PERMISSION_GRANTED
+}
+
 @Suppress("MissingPermission")
 private fun animateToUserLocation(map: MapLibreMap?, context: Context, padding: MapPadding) {
     if (map == null) return
-    if (PermissionChecker.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION
-        ) != PermissionChecker.PERMISSION_GRANTED
-    ) return
+    if (!hasLocationPermission(context)) return
 
     // MapLibre throws if the location is read before the component is activated,
     // which can still be pending right after the permission is granted.
     val lastKnown = map.locationComponent
         .takeIf { it.isLocationComponentActivated }
         ?.lastKnownLocation
-    val target = if (lastKnown != null) {
-        LatLng(lastKnown.latitude, lastKnown.longitude)
-    } else {
-        LatLng(DEFAULT_LAT, DEFAULT_LNG)
+
+    // There is no position until the first fix. Say so and leave the map alone;
+    // moving to a default city would look like the user's real location.
+    if (lastKnown == null) {
+        Toast.makeText(context, R.string.location_not_found, Toast.LENGTH_LONG).show()
+        return
     }
-    animateToVisibleCentre(map, target, DEFAULT_ZOOM, padding)
+    val target = LatLng(lastKnown.latitude, lastKnown.longitude)
+    animateToVisibleCenter(map, target, DEFAULT_ZOOM, padding)
 }
 
 @Suppress("MissingPermission")
 private fun enableLocationComponent(map: MapLibreMap?, context: Context) {
     if (map == null) return
-    if (PermissionChecker.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION
-        ) != PermissionChecker.PERMISSION_GRANTED
-    ) return
+    if (!hasLocationPermission(context)) return
 
     map.getStyle { style ->
         val activationOptions = LocationComponentActivationOptions.builder(context, style)
@@ -786,7 +780,7 @@ private fun PinBottomSheet(
                     PinRow(
                         pin = pin,
                         isSelected = pin.id == selectedPinId,
-                        gradientIndex = gradientIndexes[pin.id] ?: 0,
+                        gradientIndex = gradientIndexes.getValue(pin.id),
                         onClick = { onPinClick(pin) }
                     )
                     if (index < pins.size - 1) {
@@ -996,7 +990,7 @@ private fun MapScreenPreviewContent() {
             )
             PinBottomSheet(
                 pins = demoPins,
-                gradientIndexes = gradientIndexesOf(demoPins),
+                gradientIndexes = gradientIndexesOf(demoPins, PinGradients.size),
                 selectedPinId = null,
                 onPinClick = {}
             )
@@ -1060,7 +1054,7 @@ private fun BottomSheetPreview() {
         )
         PinBottomSheet(
             pins = pins,
-            gradientIndexes = gradientIndexesOf(pins),
+            gradientIndexes = gradientIndexesOf(pins, PinGradients.size),
             selectedPinId = null,
             onPinClick = {}
         )
